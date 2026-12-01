@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.sha || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+
+
+jobs:
+  plan:
+    if: ${{ !github.event.pull_request.draft }}
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # actions: write lets a merge queue run cancel the runs of its pull
+    # request's dead merge groups, which GitHub leaves running.
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      tier: ${{ steps.plan.outputs.tier }}
+      platform: ${{ steps.plan.outputs.platform }}
+      post_merge: ${{ steps.plan.outputs.post_merge }}
+      follow: ${{ steps.plan.outputs.follow }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Choose what this run tests
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
+        run: python3 scripts/ci/ci-plan.py plan --github-output "$GITHUB_OUTPUT"
+
+  # The Windows filesystem gate and the focused macOS workspace tests take
+  # most of a run's runner time, so they run in the merge queue, on the commit
+  # that lands, and not on every push to a pull request. Release verification
+  # runs the rest: the gate on Windows ARM64, the extractor stress tests, every
+  # macOS workspace test and the Windows compat audit.
+
+  tier:
+    needs: plan
+    if: needs.plan.outputs.tier == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo tier
+
+  heavy:
+    needs: plan
+    if: needs.plan.outputs.platform == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          if [ -f FAIL_IN_QUEUE ]; then echo "FAIL_IN_QUEUE present"; sleep 20; exit 1; fi
+          if [ -f SLOW_IN_QUEUE ]; then sleep 150; fi
+          sleep 60
+
+  post:
+    needs: plan
+    if: needs.plan.outputs.post_merge == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo post
+
+  follow:
+    needs: plan
+    if: needs.plan.outputs.follow == 'true'
+    name: Wait for the stack's top in the merge queue
+    runs-on: ubuntu-latest
+    # The queue gives an entry 180 minutes; the wait stops at 160, so the gate
+    # still reports a verdict in time.
+    timeout-minutes: 170
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Wait for the stack's top
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          BASE_BRANCH: ${{ github.event.merge_group.base_ref }}
+        run: python3 scripts/ci/ci-plan.py follow --branch "${BASE_BRANCH#refs/heads/}" --deadline-minutes 40 --interval 20
+
+
+  gate:
+    name: CI gate
+    needs: [plan, follow, tier, heavy, post]
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Require every job this run needs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          # Read again here: an entry that planned before the freeze was set
+          # must not land while a release is being promoted.
+          MERGE_FREEZE: ${{ vars.MERGE_FREEZE }}
+        run: python3 scripts/ci/ci-plan.py verdict --mode "$MODE"
+
